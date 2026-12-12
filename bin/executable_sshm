@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# sshm - tiny SSH bookmark menu (fzf + zellij)
+set -euo pipefail
+
+db="${XDG_CONFIG_HOME:-$HOME/.config}/sshm/hosts"   # name<TAB>host<TAB>user
+mkdir -p "${db%/*}"
+touch "$db"
+
+die() { echo "sshm: $*" >&2; exit 1; }
+
+usage() {
+    cat <<USAGE
+usage: sshm                         pick a host and connect
+       sshm add NAME HOST [USER]    add or update a host
+       sshm rm NAME                 remove a host
+       sshm ls                      list hosts
+USAGE
+}
+
+without() { awk -F'\t' -v n="$1" '$1 != n' "$db"; }
+
+pick() {
+    awk -F'\t' '{ printf "%s\t%s\n", $1, ($3 ? $3 "@" : "") $2 }' "$db" |
+        fzf --delimiter='\t' --tabstop=20 --reverse --prompt='ssh> '
+}
+
+case "${1:-}" in
+    add)
+        [[ $# == 3 || $# == 4 ]] || die "usage: sshm add NAME HOST [USER]"
+        for arg in "${@:2}"; do
+            [[ -n $arg && $arg != -* && $arg != *[[:space:]]* ]] || die "invalid value: '$arg'"
+        done
+        new=$(without "$2"; printf '%s\t%s\t%s\n' "$2" "$3" "${4:-}")
+        printf '%s\n' "$new" | sort > "$db"
+        echo "saved $2"
+        ;;
+    rm)
+        [[ $# == 2 ]] || die "usage: sshm rm NAME"
+        awk -F'\t' -v n="$2" '$1 == n { f=1 } END { exit !f }' "$db" || die "no such host: $2"
+        new=$(without "$2")
+        printf '%s' "${new:+$new$'\n'}" > "$db"
+        echo "removed $2"
+        ;;
+    ls)
+        awk -F'\t' '{ printf "%-20s %s%s\n", $1, ($3 ? $3 "@" : ""), $2 }' "$db"
+        ;;
+    "")
+        [[ -s $db ]] || die "no hosts yet: sshm add NAME HOST [USER]"
+
+        # in zellij: re-run ourselves inside a floating pane
+        if [[ -n ${ZELLIJ:-} && -z ${SSHM_POPUP:-} ]]; then
+            exec zellij run --floating --close-on-exit --name sshm \
+                --width 60% --height 50% -x 20% -y 25% \
+                -- env SSHM_POPUP=1 "$(realpath "$0")" >/dev/null
+        fi
+
+        choice=$(pick) || exit 0
+        IFS=$'\t' read -r name target <<< "$choice"
+
+        if [[ -n ${ZELLIJ:-} ]]; then
+            # tab closes on logout, but stays open if ssh itself fails (255)
+            zellij action new-tab --name "$name" --close-on-exit -- bash -c \
+                'ssh -- "$1"; [[ $? != 255 ]] || read -rp "ssh failed, press enter to close"' \
+                sshm "$target" >/dev/null
+        else
+            exec ssh -- "$target"
+        fi
+        ;;
+    -h|--help|help) usage ;;
+    *) usage >&2; exit 1 ;;
+esac

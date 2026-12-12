@@ -161,6 +161,16 @@ keybinds clear-defaults=true {
         bind "Alt o" { MoveTab "right"; }
         bind "Alt p" { TogglePaneInGroup; }
         bind "Alt Shift p" { ToggleGroupMarking; }
+        bind "Alt s" {
+            Run "env" "SSHM_POPUP=1" "/home/mr0xb/bin/sshm" {
+                floating true
+                close_on_exit true
+                width "60%"
+                height "50%"
+                x "20%"
+                y "25%"
+            }
+        }
         bind "Ctrl q" { Quit; }
     }
     shared_except "locked" "move" {
