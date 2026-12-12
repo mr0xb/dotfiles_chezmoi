@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+#
+# prepare-golden-vm-image.sh SOURCE_QCOW2
+#
+# One-time step: takes a qcow2 disk you already built and customized
+# (e.g. installed via GNOME Boxes: Fedora + Firefox + updates, then shut
+# down cleanly) and strips machine-specific identity from it with
+# virt-sysprep (machine-id, SSH host keys, hostname, logs, DHCP leases,
+# etc). The result is stored read-only as the "golden" image that
+# ephemeral-browser-vm.sh clones from for every throwaway VM.
+
+set -euo pipefail
+
+SOURCE="${1:?Usage: $0 /path/to/source.qcow2}"
+GOLDEN_DIR="$HOME/.local/share/ephemeral-vm/golden"
+GOLDEN_IMAGE="$GOLDEN_DIR/firefox-golden.qcow2"
+
+if [[ ! -f "$SOURCE" ]]; then
+    echo "Source image not found: $SOURCE" >&2
+    exit 1
+fi
+
+mkdir -p "$GOLDEN_DIR"
+cp --reflink=auto "$SOURCE" "$GOLDEN_IMAGE"
+chmod 644 "$GOLDEN_IMAGE"
+
+echo "Stripping machine identity with virt-sysprep..."
+virt-sysprep -a "$GOLDEN_IMAGE"
+
+chmod 444 "$GOLDEN_IMAGE"
+echo "Golden image ready: $GOLDEN_IMAGE (read-only)"

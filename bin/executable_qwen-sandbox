@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Run Qwen Code inside the podman sandbox, with the current folder as the workspace.
+# Arguments are passed to qwen. Image: ~/Projects/hermes-sandbox/.qwen/sandbox.Dockerfile
+set -euo pipefail
+
+image=${QWEN_SANDBOX_IMAGE:-localhost/qwen-sandbox:latest}
+state=${XDG_DATA_HOME:-$HOME/.local/share}/qwen-sandbox
+qwen_bin=$(readlink -f "$(command -v qwen)")
+work=$(pwd -P)
+
+# Mounting any of these would let the sandbox rewrite the host's own Qwen config and binary.
+case "$(realpath "$HOME/.qwen")/" in
+  "${work%/}"/*) echo "qwen-sandbox: cd into a project folder first (not $work)" >&2; exit 1 ;;
+esac
+
+# The sandbox keeps its own sessions and memory; settings are copied from the host each run.
+mkdir -p "$state/.qwen"
+install -m 600 "$HOME/.qwen/settings.json" "$state/.qwen/settings.json"
+
+tty=()
+[[ -t 0 && -t 1 ]] && tty=(-t)
+
+# pasta -T forwards only Ollama's port to the host's localhost; -4 because Ollama listens on IPv4 only.
+exec podman run --rm -i "${tty[@]}" \
+  --userns=keep-id \
+  --cap-drop=all \
+  --security-opt no-new-privileges \
+  --security-opt label=disable \
+  --network pasta:-4,-T,11434 \
+  -e HOME=/home/node -e TERM -e COLORTERM \
+  -v "$state:/home/node" \
+  -v "$qwen_bin:/usr/local/bin/qwen:ro" \
+  -v "$work:$work" -w "$work" \
+  "$image" /home/mr0xb/.local/lib/qwen-code/bin/qwen "$@"

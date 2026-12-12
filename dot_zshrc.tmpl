@@ -19,7 +19,7 @@ setopt SHARE_HISTORY
 
 {{ end -}}
 typeset -U path
-path=("$HOME/.local/bin" $path)
+path=("$HOME/bin" "$HOME/.local/bin" $path)
 
 if command -v mise >/dev/null 2>&1; then
   eval "$(mise activate zsh)"

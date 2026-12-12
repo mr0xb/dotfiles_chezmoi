@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+#
+# ephemeral-browser-vm.sh
+#
+# Boots a throwaway VM from the golden image via a copy-on-write overlay.
+# The overlay is deleted and the libvirt domain undefined as soon as the
+# VM stops or the viewer window is closed, so nothing persists between
+# runs and each boot gets a fresh /etc/machine-id (systemd regenerates it
+# because the golden image's machine-id file is empty).
+
+set -euo pipefail
+
+GOLDEN_IMAGE="${GOLDEN_IMAGE:-$HOME/.local/share/ephemeral-vm/golden/firefox-golden.qcow2}"
+OVERLAY_DIR="${OVERLAY_DIR:-$HOME/.local/share/ephemeral-vm/overlays}"
+MEMORY_MB="${MEMORY_MB:-3072}"
+VCPUS="${VCPUS:-2}"
+CONNECT="qemu:///session"
+
+if [[ ! -f "$GOLDEN_IMAGE" ]]; then
+    echo "Golden image not found: $GOLDEN_IMAGE" >&2
+    echo "Run prepare-golden-vm-image.sh first." >&2
+    exit 1
+fi
+
+mkdir -p "$OVERLAY_DIR"
+
+NAME="ephemeral-$(date +%s)-$$"
+OVERLAY="$OVERLAY_DIR/${NAME}.qcow2"
+
+qemu-img create -f qcow2 -F qcow2 -b "$GOLDEN_IMAGE" "$OVERLAY" >/dev/null
+
+cleanup() {
+    virsh --connect "$CONNECT" destroy "$NAME" >/dev/null 2>&1 || true
+    virsh --connect "$CONNECT" undefine "$NAME" >/dev/null 2>&1 || true
+    rm -f "$OVERLAY"
+}
+trap cleanup EXIT INT TERM
+
+echo "Starting ephemeral VM '$NAME'..."
+virt-install \
+    --connect "$CONNECT" \
+    --name "$NAME" \
+    --memory "$MEMORY_MB" \
+    --vcpus "$VCPUS" \
+    --disk "path=$OVERLAY,format=qcow2,bus=virtio" \
+    --import \
+    --osinfo detect=on,require=off \
+    --graphics spice \
+    --video virtio \
+    --channel spicevmc \
+    --network user \
+    --noautoconsole
+
+# Blocks in the foreground until the viewer window is closed.
+virt-viewer --connect "$CONNECT" --attach "$NAME"
+
+echo "Viewer closed, tearing down '$NAME'..."

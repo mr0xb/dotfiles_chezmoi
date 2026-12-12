@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+usage() {
+  cat <<'USAGE'
+Usage: fedora-bootstrap [options]
+
+Install a practical Fedora Workstation daily-driver base package set.
+
+Options:
+  --rpmfusion    Enable RPM Fusion Free + Nonfree release repositories.
+  --multimedia   After RPM Fusion is enabled, offer to install common multimedia packages.
+  --no-packages  Do not install the default package set.
+  -h, --help     Show this help.
+
+Default package set includes terminal utilities, GNOME Tweaks, clipboard tools, rsync,
+Podman/Toolbox/Distrobox, firewall GUI, firmware tooling, and media basics.
+USAGE
+}
+
+log() { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
+warn() { printf '\033[33mWARN:\033[0m %s\n' "$*" >&2; }
+die() { printf '\033[31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
+confirm() {
+  local prompt="$1" answer
+  read -r -p "$prompt [y/N] " answer
+  [[ "$answer" =~ ^[Yy]$ ]]
+}
+
+DNF="$(command -v dnf5 || command -v dnf || true)"
+[[ -n "$DNF" ]] || die "Could not find dnf5 or dnf."
+
+ENABLE_RPMFUSION=false
+MULTIMEDIA=false
+INSTALL_PACKAGES=true
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --rpmfusion) ENABLE_RPMFUSION=true ;;
+    --multimedia) MULTIMEDIA=true; ENABLE_RPMFUSION=true ;;
+    --no-packages) INSTALL_PACKAGES=false ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "Unknown option: $1" ;;
+  esac
+  shift
+done
+
+log "Updating Fedora first"
+sudo "$DNF" upgrade --refresh -y
+
+if [[ "$ENABLE_RPMFUSION" == "true" ]]; then
+  log "Enabling RPM Fusion Free + Nonfree"
+  sudo "$DNF" install -y \
+    "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm" \
+    "https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-$(rpm -E %fedora).noarch.rpm"
+  sudo "$DNF" install -y rpmfusion-free-appstream-data rpmfusion-nonfree-appstream-data || true
+fi
+
+if [[ "$INSTALL_PACKAGES" == "true" ]]; then
+  packages=(
+    git curl wget rsync unzip tar bash-completion
+    vim-enhanced neovim nano tmux
+    htop btop fastfetch
+    ripgrep fd-find fzf bat jq eza zoxide
+    gnome-tweaks gnome-extensions-app seahorse
+    wl-clipboard xclip
+    podman podman-compose toolbox distrobox
+    fwupd firewall-config
+    vlc file-roller
+  )
+
+  log "Installing default package set"
+  if ! sudo "$DNF" install -y "${packages[@]}"; then
+    warn "Bulk package install failed. Trying packages one by one so unavailable names are skipped."
+    for pkg in "${packages[@]}"; do
+      sudo "$DNF" install -y "$pkg" || warn "Could not install: $pkg"
+    done
+  fi
+fi
+
+if [[ "$MULTIMEDIA" == "true" ]]; then
+  log "Optional multimedia packages"
+  if confirm "Swap Fedora ffmpeg-free for RPM Fusion ffmpeg? Review transaction carefully."; then
+    sudo "$DNF" swap -y ffmpeg-free ffmpeg --allowerasing || warn "ffmpeg swap failed."
+  fi
+  sudo "$DNF" install -y gstreamer1-plugins-bad-freeworld gstreamer1-plugins-ugly libavcodec-freeworld || true
+fi
+
+log "Done"
+printf 'Suggested next steps:\n'
+printf '  fedora-gnome-tweaks\n'
+printf '  fedora-flatpaks essentials\n'
+printf '  fedora-health\n'

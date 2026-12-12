@@ -1,0 +1,219 @@
+#!/usr/bin/env bash
+#
+# flac-tag-from-filename -- set TITLE / TRACKNUMBER tags on FLAC files from
+# their filenames, for collections named "NN - Title.flac".
+#
+# Anything in parentheses is stripped from the title by default, so
+# "05 - Echoes (edited version).flac" becomes TITLE=Echoes, TRACKNUMBER=05.
+#
+# A TITLE tag that is already present is left alone by default; the track
+# number and friends are still written.  Use -o to overwrite the title.
+#
+# Requires: metaflac (from the flac package).
+
+set -u -o pipefail
+
+progname=${0##*/}
+
+usage() {
+    cat <<EOF
+Usage: $progname [OPTIONS] [DIR|FILE ...]
+
+Sets TITLE and TRACKNUMBER on FLAC files from filenames of the form:
+
+    NN - Title.flac                 -> TRACKNUMBER=NN  TITLE=Title
+    D-NN - Title.flac               -> also DISCNUMBER=D
+    NN - Title (remaster).flac      -> TITLE=Title      (parens stripped)
+
+Track numbers are written zero-padded to two digits ("5" -> "05").
+
+With no arguments, operates on the current directory.
+
+Options:
+  -n, --dry-run       Show what would change; write nothing.
+  -r, --recursive     Descend into subdirectories (one album per dir).
+  -k, --keep-parens   Keep parenthetical text in the title.
+  -b, --strip-brackets  Also strip [square bracket] text from the title.
+  -o, --overwrite-title  Overwrite TITLE even when the file already has one.
+  -s, --skip-existing Skip files that already have a TITLE entirely (not even
+                      TRACKNUMBER is written).
+  -P, --no-pad        Write TRACKNUMBER unpadded ("05" -> "5").
+  -z, --zero-pad      Accepted for compatibility; padding is now the default.
+  -T, --track-total   Also write TRACKTOTAL/TOTALTRACKS, counted per directory.
+  -h, --help          Show this help.
+
+By default an existing TITLE tag is preserved while TRACKNUMBER (and
+DISCNUMBER / TRACKTOTAL) are still written.  Pass -o to overwrite titles, or
+-s to leave such files completely untouched.
+
+Examples:
+  $progname -n                       # preview the current album
+  $progname                          # tag the current album
+  $progname -r -T ~/music/Pink\\ Floyd  # tag every album under a tree
+  $progname -o                       # re-derive titles from the filenames
+EOF
+}
+
+dry_run=0
+recursive=0
+keep_parens=0
+strip_brackets=0
+overwrite_title=0
+skip_existing=0
+pad=1
+track_total=0
+
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        -n|--dry-run)        dry_run=1 ;;
+        -r|--recursive)      recursive=1 ;;
+        -k|--keep-parens)    keep_parens=1 ;;
+        -b|--strip-brackets) strip_brackets=1 ;;
+        -o|--overwrite-title|--force-title)
+                             overwrite_title=1 ;;
+        -s|--skip-existing)  skip_existing=1 ;;
+        -z|--zero-pad)       pad=1 ;;
+        -P|--no-pad)         pad=0 ;;
+        -T|--track-total)    track_total=1 ;;
+        -h|--help)           usage; exit 0 ;;
+        --)                  shift; break ;;
+        -*)                  echo "$progname: unknown option: $1" >&2; usage >&2; exit 2 ;;
+        *)                   break ;;
+    esac
+    shift
+done
+
+command -v metaflac >/dev/null 2>&1 || {
+    echo "$progname: metaflac not found (install the 'flac' package)" >&2
+    exit 1
+}
+
+targets=("$@")
+[[ ${#targets[@]} -eq 0 ]] && targets=(.)
+
+# Derive a title from a basename: drop the extension, the leading track
+# number, and (unless -k) any parenthetical text.
+clean_title() {
+    local name=$1
+    name=${name%.[Ff][Ll][Aa][Cc]}
+    name=$(sed -E 's/^[0-9]+([-_][0-9]+)?[[:space:]]*[-._][[:space:]]*//' <<<"$name")
+    (( keep_parens ))    || name=$(sed -E 's/\([^)]*\)//g' <<<"$name")
+    (( strip_brackets )) && name=$(sed -E 's/\[[^]]*\]//g' <<<"$name")
+    # collapse runs of whitespace and trim the ends
+    name=$(sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//' <<<"$name")
+    printf '%s' "$name"
+}
+
+tagged=0 skipped=0 failed=0 preserved=0
+
+process_dir() {
+    local dir=$1
+    local -a files=()
+    local f
+    while IFS= read -r -d '' f; do files+=("$f"); done \
+        < <(find "$dir" -maxdepth 1 -type f \( -iname '*.flac' \) -print0 | sort -z)
+
+    [[ ${#files[@]} -eq 0 ]] && return 0
+
+    echo "== ${dir}  (${#files[@]} file(s))"
+    local total=${#files[@]}
+    for f in "${files[@]}"; do
+        process_file "$f" "$total"
+    done
+}
+
+process_file() {
+    local f=$1 total=${2:-}
+    local base disc num title
+    base=${f##*/}
+
+    # Require a leading track number, optionally preceded by "D-".
+    if [[ ! $base =~ ^([0-9]+[-_])?([0-9]+)[[:space:]]*[-._][[:space:]] ]]; then
+        printf '  skip  %s (no "NN - " prefix)\n' "$base"
+        (( skipped++ ))
+        return
+    fi
+    disc=${BASH_REMATCH[1]%[-_]}
+    num=${BASH_REMATCH[2]}
+
+    local existing keep_title=0
+    existing=$(metaflac --show-tag=TITLE "$f" 2>/dev/null | sed -n '1s/^TITLE=//p')
+
+    if [[ -n $existing ]]; then
+        if (( skip_existing )); then
+            printf '  skip  %s (TITLE already set)\n' "$base"
+            (( skipped++ ))
+            return
+        fi
+        (( overwrite_title )) || keep_title=1
+    fi
+
+    title=$(clean_title "$base")
+    if [[ -z $title ]] && (( ! keep_title )); then
+        printf '  skip  %s (empty title after cleanup)\n' "$base"
+        (( skipped++ ))
+        return
+    fi
+
+    num=$((10#$num))
+    (( pad )) && num=$(printf '%02d' "$num")
+
+    local -a args=( --remove-tag=TRACKNUMBER --set-tag="TRACKNUMBER=$num" )
+    local desc="TRACKNUMBER=$num  TITLE=$title"
+
+    if (( keep_title )); then
+        desc="TRACKNUMBER=$num  TITLE=$existing  (kept)"
+        (( preserved++ ))
+    else
+        args+=( --remove-tag=TITLE --set-tag="TITLE=$title" )
+    fi
+
+    if [[ -n $disc ]]; then
+        disc=$((10#$disc))
+        args+=( --remove-tag=DISCNUMBER --set-tag="DISCNUMBER=$disc" )
+        desc="DISCNUMBER=$disc  $desc"
+    fi
+
+    if (( track_total )) && [[ -n $total ]]; then
+        args+=(
+            --remove-tag=TRACKTOTAL --remove-tag=TOTALTRACKS
+            --set-tag="TRACKTOTAL=$total" --set-tag="TOTALTRACKS=$total"
+        )
+        desc="$desc  [of $total]"
+    fi
+
+    if (( dry_run )); then
+        printf '  would %s\n' "$desc"
+        (( tagged++ ))
+    elif metaflac "${args[@]}" "$f"; then
+        printf '  ok    %s\n' "$desc"
+        (( tagged++ ))
+    else
+        printf '  FAIL  %s\n' "$base" >&2
+        (( failed++ ))
+    fi
+}
+
+for t in "${targets[@]}"; do
+    if [[ -f $t ]]; then
+        process_file "$t" ""
+    elif [[ -d $t ]]; then
+        if (( recursive )); then
+            while IFS= read -r -d '' d; do
+                process_dir "$d"
+            done < <(find "$t" -type d -print0 | sort -z)
+        else
+            process_dir "$t"
+        fi
+    else
+        echo "$progname: no such file or directory: $t" >&2
+        (( failed++ ))
+    fi
+done
+
+echo
+(( dry_run )) && echo "Dry run -- nothing written."
+printf 'Done: %d tagged, %d skipped, %d failed' "$tagged" "$skipped" "$failed"
+(( preserved )) && printf ' (%d existing title(s) kept)' "$preserved"
+printf '.\n'
+(( failed == 0 ))

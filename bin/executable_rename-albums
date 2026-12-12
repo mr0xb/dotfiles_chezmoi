@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+#
+# Rename album folders to include the release year from their audio tags.
+#
+# Reads the date/year tag from every audio file in each folder, takes the
+# majority value, and renames "Album" -> "Album (1973)".
+#
+# Dry run by default; pass --apply to actually rename.
+
+set -uo pipefail
+
+ROOT="."
+APPLY=0
+FORMAT='%n (%y)'
+AUDIO_EXT="flac wav mp3 dts m4a ape wv ogg opus aiff aif dsf"
+
+usage() {
+    cat <<'USAGE'
+Usage: rename-albums.sh [OPTIONS] [DIRECTORY]
+
+Renames each subdirectory of DIRECTORY (default: current directory) to include
+the release year found in its audio file tags.
+
+Options:
+  -a, --apply           Perform the renames. Without this, only shows what
+                        would happen (dry run).
+  -f, --format FMT      Naming pattern. Placeholders:
+                          %n  current folder name
+                          %y  year from tags
+                          %a  album name from tags
+                        Default: '%n (%y)'
+  -h, --help            Show this help.
+
+Examples:
+  rename-albums.sh                          # dry run of current directory
+  rename-albums.sh --apply                  # do it
+  rename-albums.sh -f '%y - %n' --apply     # "1973 - The Dark Side of the Moon"
+  rename-albums.sh -f '%a (%y)' --apply     # use the album tag, not folder name
+USAGE
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -a|--apply)  APPLY=1; shift ;;
+        -f|--format) FORMAT="${2:-}"; [[ -z "$FORMAT" ]] && { echo "--format needs a value" >&2; exit 2; }; shift 2 ;;
+        -h|--help)   usage; exit 0 ;;
+        -*)          echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+        *)           ROOT="$1"; shift ;;
+    esac
+done
+
+command -v ffprobe >/dev/null || { echo "ffprobe not found (install ffmpeg)" >&2; exit 1; }
+[[ -d "$ROOT" ]] || { echo "Not a directory: $ROOT" >&2; exit 1; }
+
+# Build a find expression matching the audio extensions.
+find_args=()
+for ext in $AUDIO_EXT; do
+    find_args+=( -iname "*.${ext}" -o )
+done
+unset 'find_args[${#find_args[@]}-1]'   # drop trailing -o
+
+# Read one tag from a file. Parses key=value so we are immune to the fact that
+# ffprobe returns tags in file order, not in the order we asked for, and to the
+# tag name being cased differently in different files (DATE / Date / date).
+get_tag() {
+    local file="$1" want="$2"
+    ffprobe -v error -show_entries format_tags -of default=nw=0 -- "$file" 2>/dev/null \
+        | awk -v want="$want" '
+            BEGIN { IGNORECASE = 1 }
+            /^TAG:/ {
+                sub(/^TAG:/, "")
+                eq = index($0, "=")
+                if (eq == 0) next
+                key = substr($0, 1, eq - 1)
+                val = substr($0, eq + 1)
+                if (tolower(key) == tolower(want) && val != "") { print val; exit }
+            }'
+}
+
+# Most common non-empty value on stdin, or empty if there are none.
+majority() {
+    grep -v '^$' | sort | uniq -c | sort -rn | head -1 | sed 's/^ *[0-9]* //'
+}
+
+# Literal replacement of every occurrence of $2 in $1 with $3.
+# Deliberately avoids ${var//a/b}: since bash 5.2 an '&' in the replacement
+# text means "the matched text", which would mangle folder names containing &.
+str_replace() {
+    local rest="$1" needle="$2" repl="$3" out=""
+    while [[ "$rest" == *"$needle"* ]]; do
+        out+="${rest%%"$needle"*}$repl"
+        rest="${rest#*"$needle"}"
+    done
+    printf '%s' "$out$rest"
+}
+
+renamed=0; skipped=0; failed=0
+declare -a NOTES=()
+
+# Sort folders so output is stable and predictable.
+while IFS= read -r -d '' dir; do
+    name="$(basename "$dir")"
+
+    mapfile -t files < <(find "$dir" -type f \( "${find_args[@]}" \) -print | sort)
+    if [[ ${#files[@]} -eq 0 ]]; then
+        NOTES+=("$name — no audio files found")
+        (( skipped++ )); continue
+    fi
+
+    raw_year="$(for f in "${files[@]}"; do get_tag "$f" date; done | majority)"
+    [[ -z "$raw_year" ]] && raw_year="$(for f in "${files[@]}"; do get_tag "$f" year; done | majority)"
+
+    # Accept "1973", "1973-03-01", "01/03/1973" etc — pull out the 4-digit year.
+    year="$(grep -oE '(19|20)[0-9]{2}' <<<"$raw_year" | head -1)"
+    if [[ -z "$year" ]]; then
+        NOTES+=("$name — no date tag on ${#files[@]} file(s)")
+        (( skipped++ )); continue
+    fi
+
+    album="$(for f in "${files[@]}"; do get_tag "$f" album; done | majority)"
+    [[ -z "$album" ]] && album="$name"
+    # Multi-disc sets often tag "Album CD1" / "Album CD2"; trim that for naming.
+    album="$(sed -E 's/[[:space:]]*\(?(CD|Disc)[[:space:]]*[0-9]+\)?[[:space:]]*$//I' <<<"$album")"
+
+    # Strip an existing "(1973)" or " - 1973" suffix so re-runs are idempotent.
+    base="$(sed -E 's/[[:space:]]*[[(]?(19|20)[0-9]{2}[])]?[[:space:]]*$//; s/[[:space:]]*-[[:space:]]*$//' <<<"$name")"
+
+    new="$FORMAT"
+    new="$(str_replace "$new" '%n' "$base")"
+    new="$(str_replace "$new" '%y' "$year")"
+    new="$(str_replace "$new" '%a' "$album")"
+    new="$(sed -E 's#/#-#g; s/^[[:space:]]+//; s/[[:space:]]+$//' <<<"$new")"
+
+    if [[ "$new" == "$name" ]]; then
+        NOTES+=("$name — already named correctly")
+        (( skipped++ )); continue
+    fi
+
+    target="$(dirname "$dir")/$new"
+    if [[ -e "$target" ]]; then
+        NOTES+=("$name — target already exists: $new")
+        (( failed++ )); continue
+    fi
+
+    if [[ $APPLY -eq 1 ]]; then
+        if mv -n -- "$dir" "$target"; then
+            printf 'renamed  %s\n      -> %s\n' "$name" "$new"
+            (( renamed++ ))
+        else
+            NOTES+=("$name — mv failed")
+            (( failed++ ))
+        fi
+    else
+        printf 'would rename  %s\n           -> %s\n' "$name" "$new"
+        (( renamed++ ))
+    fi
+done < <(find "$ROOT" -mindepth 1 -maxdepth 1 -type d -print0 | sort -z)
+
+if [[ ${#NOTES[@]} -gt 0 ]]; then
+    echo
+    echo "Skipped:"
+    printf '  %s\n' "${NOTES[@]}"
+fi
+
+echo
+if [[ $APPLY -eq 1 ]]; then
+    echo "Done: $renamed renamed, $skipped skipped, $failed failed."
+else
+    echo "Dry run: $renamed would be renamed, $skipped skipped, $failed blocked."
+    echo "Re-run with --apply to perform the renames."
+fi
+
+[[ $failed -gt 0 ]] && exit 1
+exit 0

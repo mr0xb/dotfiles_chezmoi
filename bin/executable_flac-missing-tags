@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+#
+# flac-missing-tags.sh - report FLAC files that lack one or more required
+# Vorbis comment tags (default: ALBUM TITLE DATE ARTIST).
+#
+# A tag counts as missing when it is absent entirely or present but empty.
+# Tag names are compared case-insensitively, as the Vorbis comment spec says.
+
+set -uo pipefail
+
+TAGS="ALBUM,TITLE,DATE,ARTIST"
+quiet=0
+
+usage() {
+    cat <<'USAGE'
+Usage: flac-missing-tags.sh [-t TAG,TAG,...] [-q] [PATH ...]
+
+Recursively scans PATH (default: current directory) for *.flac files and
+prints those missing any of the required tags.
+
+  -t TAGS   comma-separated list of required tags
+            (default: ALBUM,TITLE,DATE,ARTIST)
+  -q        quiet: print only the paths of offending files, one per line,
+            with no per-tag detail and no summary (pipe-friendly)
+  -h        this help
+
+Exit status: 0 = every file has all tags, 1 = some file is missing a tag,
+2 = usage error or a file could not be read.
+USAGE
+}
+
+while getopts ':t:qh' opt; do
+    case "$opt" in
+        t) TAGS="$OPTARG" ;;
+        q) quiet=1 ;;
+        h) usage; exit 0 ;;
+        :) echo "error: -$OPTARG requires an argument" >&2; usage >&2; exit 2 ;;
+        *) echo "error: unknown option -$OPTARG" >&2; usage >&2; exit 2 ;;
+    esac
+done
+shift $((OPTIND - 1))
+
+command -v metaflac >/dev/null 2>&1 || {
+    echo "error: metaflac not found (install the 'flac' package)" >&2
+    exit 2
+}
+
+(( $# )) || set -- .
+
+scanned=0 bad=0 unreadable=0
+
+while IFS= read -r -d '' file; do
+    scanned=$((scanned + 1))
+
+    tags=$(metaflac --export-tags-to=- -- "$file" 2>/dev/null)
+    if (( $? != 0 )); then
+        unreadable=$((unreadable + 1))
+        printf '%s\n' "$file" >&2
+        echo "    !! could not read tags (not a FLAC file, or corrupt)" >&2
+        continue
+    fi
+
+    missing=$(printf '%s\n' "$tags" | awk -v want="$TAGS" '
+        BEGIN {
+            n = split(want, w, /,/)
+            for (i = 1; i <= n; i++) {
+                gsub(/^[ \t]+|[ \t]+$/, "", w[i])
+                w[i] = toupper(w[i])
+                need[w[i]] = 1
+            }
+        }
+        {
+            eq = index($0, "=")
+            if (eq == 0) next                       # continuation of a multi-line value
+            key = toupper(substr($0, 1, eq - 1))
+            val = substr($0, eq + 1)
+            gsub(/^[ \t]+|[ \t]+$/, "", val)
+            if ((key in need) && val != "") have[key] = 1
+        }
+        END {
+            out = ""
+            for (i = 1; i <= n; i++)
+                if (!(w[i] in have)) out = out (out == "" ? "" : ", ") w[i]
+            print out
+        }')
+
+    [[ -z $missing ]] && continue
+
+    bad=$((bad + 1))
+    if (( quiet )); then
+        printf '%s\n' "$file"
+    else
+        printf '%s\n    missing: %s\n' "$file" "$missing"
+    fi
+done < <(find "$@" -type f -iname '*.flac' -print0 | sort -z)
+
+if (( ! quiet )); then
+    printf '\n%d file(s) scanned, %d missing tags' "$scanned" "$bad" >&2
+    (( unreadable )) && printf ', %d unreadable' "$unreadable" >&2
+    printf '\n' >&2
+fi
+
+(( unreadable )) && exit 2
+(( bad )) && exit 1
+exit 0
