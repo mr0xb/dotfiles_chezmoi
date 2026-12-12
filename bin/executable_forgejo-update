@@ -1,0 +1,270 @@
+#!/usr/bin/env bash
+# Update the Forgejo binary within its current major version, and roll back
+# (binary and database) if the new one is unhealthy. Run as root on the server.
+#
+# Usage: forgejo-update [--check]     --check only reports what it would do
+#
+# Needs: curl, gpg, python3, flock, systemctl, and pg_dump for PostgreSQL.
+# Any setting below can be overridden from the environment.
+set -Eeuo pipefail
+umask 077
+export PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+BIN=${BIN:-/usr/local/bin/forgejo}
+SERVICE=${SERVICE:-forgejo.service}
+RUN_AS=${RUN_AS:-git}
+WORK_PATH=${WORK_PATH:-/var/lib/forgejo}
+CONFIG=${CONFIG:-/etc/forgejo/app.ini}
+HEALTH_URL=${HEALTH_URL:-https://git.sbriggs.io/api/healthz}
+HEALTH_TIMEOUT=${HEALTH_TIMEOUT:-300}
+BACKUP_DIR=${BACKUP_DIR:-/var/backups/forgejo-update}
+STATE_DIR=${STATE_DIR:-/var/lib/forgejo-update}
+KEEP_BACKUPS=${KEEP_BACKUPS:-5}
+
+API=https://codeberg.org/api/v1/repos/forgejo/forgejo/releases
+DOWNLOADS=https://codeberg.org/forgejo/forgejo/releases/download
+SIGNING_KEY=EB114F5E6C0DC2BCDD183550A4B61A2DC5923710
+
+log() { printf '%s %s\n' "$(date '+%F %T')" "$*"; }
+die() { log "ERROR: $*" >&2; exit 1; }
+
+# read a key from the [database] section of app.ini
+db_setting() {
+    awk -v want="$1" '
+        /^[[:space:]]*\[/ { in_db = ($0 ~ /^[[:space:]]*\[database\]/) ; next }
+        in_db && index($0, "=") {
+            key = substr($0, 1, index($0, "=") - 1); gsub(/[[:space:]]/, "", key)
+            if (key != want) next
+            val = substr($0, index($0, "=") + 1)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", val); gsub(/^["`]|["`]$/, "", val)
+            print val; exit
+        }' "$CONFIG"
+}
+
+healthy() {
+    local deadline=$((SECONDS + HEALTH_TIMEOUT))
+    while :; do
+        if systemctl is-active --quiet "$SERVICE" &&
+            curl -fsS -m 10 "$HEALTH_URL" 2>/dev/null |
+            python3 -I -c 'import json,sys; sys.exit(json.load(sys.stdin)["status"] != "pass")' 2>/dev/null
+        then
+            return 0
+        fi
+        [ "$SECONDS" -lt "$deadline" ] || return 1
+        sleep 5
+    done
+}
+
+installed_version() {
+    "$1" --version | grep -oiE 'version [0-9]+\.[0-9]+\.[0-9]+' | head -n1 | awk '{print $2}'
+}
+
+pg() { runuser -u postgres -- "$@"; }
+
+backup_db() {
+    case $DB_TYPE in
+        sqlite3)
+            local f
+            for f in "$DB_PATH" "$DB_PATH-wal" "$DB_PATH-shm"; do
+                [ ! -e "$f" ] || cp -a "$f" "$backup/" || return 1
+            done
+            [ -s "$backup/$(basename "$DB_PATH")" ]
+            ;;
+        postgres)
+            pg pg_dump -Fc "$DB_NAME" >"$backup/db.dump" || return 1
+            pg_restore --list "$backup/db.dump" >/dev/null
+            ;;
+    esac
+}
+
+# the upgraded database is kept aside, never deleted
+restore_db() {
+    case $DB_TYPE in
+        sqlite3)
+            local f saved
+            for f in "$DB_PATH" "$DB_PATH-wal" "$DB_PATH-shm"; do
+                [ ! -e "$f" ] || mv "$f" "$f.failed-$stamp" || return 1
+                saved="$backup/$(basename "$f")"
+                [ ! -e "$saved" ] || cp -a "$saved" "$f" || return 1
+            done
+            ;;
+        postgres)
+            pg psql -v ON_ERROR_STOP=1 -q -c \
+                "ALTER DATABASE \"$DB_NAME\" RENAME TO \"${DB_NAME}_failed_$stamp\"" &&
+                pg createdb -T template0 -E UTF8 -O "$DB_USER" "$DB_NAME" &&
+                pg pg_restore --exit-on-error -d "$DB_NAME" <"$backup/db.dump"
+            ;;
+    esac
+}
+
+swap_in() { # atomically replace the installed binary with $1
+    install -o root -g root -m 755 "$1" "$BIN.new" && mv -f "$BIN.new" "$BIN" || return 1
+    ! command -v restorecon >/dev/null 2>&1 || restorecon "$BIN" || true
+}
+
+# ---- rollback: runs on any exit once the service has been stopped ----
+stage=idle # idle -> stopped -> started (new binary may have migrated the db)
+tmp=
+
+on_exit() {
+    local status=$?
+    set +e
+    trap '' HUP INT TERM
+    if [ "$stage" != idle ]; then
+        [ "$status" -ne 0 ] || status=1
+        log "Update to $new failed; rolling back to $current"
+        systemctl stop "$SERVICE"
+        local ok=1
+        swap_in "$backup/forgejo" || ok=0
+        if [ "$stage" = started ]; then
+            echo "$new" >>"$STATE_DIR/failed-versions"
+            restore_db || ok=0
+        fi
+        if [ "$ok" -eq 1 ] && systemctl start "$SERVICE" && healthy; then
+            log "Rolled back: $current is running and healthy"
+        else
+            log "ROLLBACK FAILED, fix by hand. Backup: $backup"
+            status=2
+        fi
+    fi
+    [ -z "$tmp" ] || rm -rf "$tmp"
+    exit "$status"
+}
+trap on_exit EXIT
+trap 'exit 130' HUP INT TERM
+
+# ---- checks ----
+check_only=0
+case ${1:-} in
+    '') ;;
+    --check) check_only=1 ;;
+    *) die "usage: forgejo-update [--check]" ;;
+esac
+
+[ "$(id -u)" -eq 0 ] || die "run as root"
+for c in curl gpg python3 flock systemctl runuser; do
+    command -v "$c" >/dev/null || die "missing command: $c"
+done
+[ -x "$BIN" ] || die "$BIN not found"
+[ -r "$CONFIG" ] || die "cannot read $CONFIG"
+mkdir -p "$BACKUP_DIR" "$STATE_DIR/gnupg"
+
+exec 9>"$STATE_DIR/lock"
+flock -n 9 || die "another update is already running"
+
+case $(uname -m) in
+    x86_64) arch=amd64 ;;
+    aarch64) arch=arm64 ;;
+    *) die "unsupported architecture: $(uname -m)" ;;
+esac
+
+current=$(installed_version "$BIN")
+[ -n "$current" ] || die "cannot read the installed version"
+major=${current%%.*}
+
+releases=$(curl -fsS -m 60 "$API?draft=false&pre-release=false&limit=50") ||
+    die "cannot reach Codeberg"
+versions=$(python3 -I -c '
+import json, re, sys
+for r in json.load(sys.stdin):
+    m = re.fullmatch(r"v(\d+\.\d+\.\d+)", r["tag_name"])
+    if m and not r["draft"] and not r["prerelease"]:
+        print(m.group(1))
+' <<<"$releases")
+
+newest=$(sort -V <<<"$versions" | tail -n1)
+[ "${newest%%.*}" -le "$major" ] ||
+    log "NOTE: Forgejo $newest is out. Major upgrades are manual: read its release notes"
+new=$(grep "^$major\." <<<"$versions" | sort -V | tail -n1 || true)
+
+if [ -z "$new" ] || [ "$(printf '%s\n' "$current" "$new" | sort -V | tail -n1)" = "$current" ]; then
+    log "Up to date ($current)"
+    exit 0
+fi
+if grep -qxF "$new" "$STATE_DIR/failed-versions" 2>/dev/null; then
+    log "Skipping $new: it failed before (see $STATE_DIR/failed-versions)"
+    exit 0
+fi
+
+# database: make sure we can back it up before changing anything
+DB_TYPE=$(db_setting DB_TYPE)
+case $DB_TYPE in
+    sqlite3)
+        DB_PATH=$(db_setting PATH)
+        DB_PATH=${DB_PATH:-data/forgejo.db}
+        [[ $DB_PATH = /* ]] || DB_PATH=$WORK_PATH/$DB_PATH
+        [ -s "$DB_PATH" ] || die "SQLite database not found: $DB_PATH"
+        ;;
+    postgres)
+        DB_NAME=$(db_setting NAME)
+        DB_USER=$(db_setting USER)
+        host=$(db_setting HOST)
+        case ${host:-localhost} in
+            localhost* | 127.* | /* | '[::1]'*) ;;
+            *) die "PostgreSQL on another host ($host) is not supported" ;;
+        esac
+        for c in pg_dump pg_restore psql createdb; do
+            command -v "$c" >/dev/null || die "missing command: $c"
+        done
+        pg psql -qc 'select 1' >/dev/null || die "cannot connect as the postgres user"
+        ;;
+    *) die "database type '$DB_TYPE' is not supported by this script" ;;
+esac
+
+if [ "$check_only" -eq 1 ]; then
+    log "Would update $current -> $new ($DB_TYPE database)"
+    exit 0
+fi
+
+# if it is already unhealthy, a failed health check would tell us nothing
+HEALTH_TIMEOUT=15 healthy || die "Forgejo is unhealthy before the update; not touching it"
+
+# ---- download and verify, while the old version is still serving ----
+tmp=$(mktemp -d "$STATE_DIR/download.XXXXXX")
+file=forgejo-$new-linux-$arch
+log "Downloading $file"
+for f in "$file" "$file.asc" "$file.sha256"; do
+    curl -fsSL -m 900 -o "$tmp/$f" "$DOWNLOADS/v$new/$f" || die "download failed: $f"
+done
+
+(cd "$tmp" && sha256sum --quiet -c "$file.sha256") || die "checksum mismatch"
+export GNUPGHOME=$STATE_DIR/gnupg
+# refreshed each time because the key's expiry date gets extended
+gpg --batch -q --keyserver hkps://keys.openpgp.org --recv-keys "$SIGNING_KEY" 2>/dev/null ||
+    log "Could not refresh the signing key; using the saved copy"
+signature=$(gpg --batch --status-fd 1 --verify "$tmp/$file.asc" "$tmp/$file" 2>/dev/null) ||
+    die "signature verification failed"
+grep -q '^\[GNUPG:\] GOODSIG ' <<<"$signature" &&
+    grep -q "^\[GNUPG:\] VALIDSIG .* $SIGNING_KEY\$" <<<"$signature" ||
+    die "not signed by the Forgejo release key"
+
+chmod 755 "$tmp/$file"
+[ "$(installed_version "$tmp/$file")" = "$new" ] || die "downloaded binary does not run"
+
+# ---- upgrade ----
+stamp=$(date +%Y%m%d_%H%M%S)
+backup=$BACKUP_DIR/$stamp-$current
+mkdir "$backup"
+cp -a "$BIN" "$backup/forgejo"
+cp -a "$CONFIG" "$backup/app.ini"
+
+# recommended by the upgrade guide: queued data may not survive a new version
+runuser -u "$RUN_AS" -- "$BIN" -w "$WORK_PATH" -c "$CONFIG" manager flush-queues --timeout 5m ||
+    die "could not flush queues"
+
+log "Stopping $SERVICE"
+stage=stopped
+systemctl stop "$SERVICE"
+backup_db || die "database backup failed"
+
+swap_in "$tmp/$file"
+stage=started
+log "Starting $new"
+systemctl start "$SERVICE"
+healthy || die "health check failed after ${HEALTH_TIMEOUT}s"
+stage=idle
+log "Updated $current -> $new. Backup: $backup"
+
+# prune old backups (names start with a timestamp, so they sort by age)
+find "$BACKUP_DIR" -mindepth 1 -maxdepth 1 -type d | sort -r |
+    tail -n +$((KEEP_BACKUPS + 1)) | xargs -r rm -rf --

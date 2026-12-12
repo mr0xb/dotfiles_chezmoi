@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -eu
+
+PORT=${1:-8000}
+DIR=${2:-.}
+BIND=${3:-127.0.0.1}
+
+if command -v python3 &> /dev/null; then
+    PYTHON_CMD="python3"
+elif command -v python &> /dev/null; then
+    PYTHON_CMD="python"
+elif command -v python2 &> /dev/null; then
+    PYTHON_CMD="python2"
+else
+    echo "Error: No Python interpreter found." >&2
+    exit 1
+fi
+
+VERSION=$("$PYTHON_CMD" -c 'import sys; print(sys.version_info[0])')
+
+case "$VERSION" in
+    3)
+        exec "$PYTHON_CMD" -m http.server "$PORT" --directory "$DIR" --bind "$BIND"
+        ;;
+    2)
+        # Python 2's SimpleHTTPServer has no --bind or --directory options
+        cd "$DIR"
+        exec "$PYTHON_CMD" -c '
+		import sys, BaseHTTPServer, SimpleHTTPServer
+		address = (sys.argv[1], int(sys.argv[2]))
+		BaseHTTPServer.HTTPServer(address, SimpleHTTPServer.SimpleHTTPRequestHandler).serve_forever()
+		' "$BIND" "$PORT"
+        ;;
+    *)
+        echo "Error: Unknown Python version: $VERSION" >&2
+        exit 1
+        ;;
+esac

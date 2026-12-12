@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+#is it worth it? let me work it. i put my ram down flip it and reverse it
+
+WORKDIR="/dev/shm/work_$$"
+mkdir -p "$WORKDIR"
+
+echo "🚀 RAM workspace created at: $WORKDIR"
+echo "Type 'exit' when you're done to clean it up."
+echo
+
+(
+    cd "$WORKDIR" || exit 1
+    bash --noprofile --norc -i
+)
+
+echo "🧹 Cleaning up RAM workspace: $WORKDIR"
+rm -rf "$WORKDIR"
+echo "Done."
+

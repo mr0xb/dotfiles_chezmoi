@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# Download the auto-generated English subtitles of a video with yt-dlp.
+# Usage: ytt [url] [directory] [yt-dlp options...]
+# Without a url it prompts for one, in a floating pane when inside zellij.
+
+set -u
+
+popup=0
+if [ "${1:-}" = "--popup" ]; then
+    popup=1
+    shift
+fi
+
+url=${1:-}
+[ $# -gt 0 ] && shift
+
+dir=$HOME/Downloads/yt-transcripts
+if [ $# -gt 0 ] && [[ $1 != -* ]]; then
+    dir=${1:-$dir}
+    shift
+fi
+
+# no url inside zellij: run this script again in a floating pane
+if [ -z "$url" ] && [ "$popup" -eq 0 ] && [ -n "${ZELLIJ:-}" ]; then
+    exec zellij run --floating --close-on-exit --name ytt --cwd "$PWD" \
+        --width 80% --height 3 --x 10% --y 40% \
+        -- "$0" --popup "" "$dir" "$@" >/dev/null
+fi
+
+# zellij has no overlay, so darken the default colours of the other terminal
+# panes in this tab while the popup is open
+dimmed=()
+dim_panes() {
+    local id ids try
+    # zellij may not list this new pane for a moment, so retry briefly
+    for try in 1 2 3 4 5 6 7 8 9 10; do
+        ids=$(zellij action list-panes --json --all | python3 -c '
+import json, sys
+panes = [p for p in json.load(sys.stdin) if not p["is_plugin"]]
+me = int(sys.argv[1])
+tabs = [p["tab_id"] for p in panes if p["id"] == me]
+if not tabs:
+    sys.exit(1)
+print(*(p["id"] for p in panes if p["tab_id"] == tabs[0] and p["id"] != me))
+' "$ZELLIJ_PANE_ID" 2>/dev/null) && break
+        sleep 0.1
+    done
+    for id in ${ids:-}; do
+        zellij action set-pane-color --pane-id "terminal_$id" \
+            --fg '#5a5475' --bg '#100e23' && dimmed+=("$id")
+    done
+}
+undim_panes() {
+    local id
+    for id in ${dimmed[@]+"${dimmed[@]}"}; do
+        zellij action set-pane-color --pane-id "terminal_$id" --reset
+    done
+    dimmed=()
+}
+
+if [ "$popup" -eq 1 ]; then
+    # restore the colours however the popup ends: done, Ctrl+C or closed
+    trap undim_panes EXIT
+    trap 'exit 130' HUP INT TERM
+    dim_panes
+fi
+
+download() {
+    if [ -z "$url" ]; then
+        read -r -p "URL to transcribe: " url
+        # the pane starts one line tall; grow it to show the download
+        if [ "$popup" -eq 1 ] && [ -n "$url" ]; then
+            zellij action change-floating-pane-coordinates \
+                --pane-id "$ZELLIJ_PANE_ID" --width 80% --height 50% --x 10% --y 25%
+        fi
+    fi
+    if [ -z "$url" ]; then
+        echo "ytt: no URL given" >&2
+        return 1
+    fi
+    mkdir -p -- "$dir" || return 1
+    yt-dlp \
+        --paths "$dir" --output "yt-transcription.%(ext)s" \
+        --write-auto-sub --sub-lang en --skip-download "$@" -- "$url"
+}
+
+download "$@"
+status=$?
+
+# keep the floating pane open long enough to read the result
+if [ "$popup" -eq 1 ]; then
+    echo
+    read -r -p "Finished (exit $status). Press Enter to close."
+fi
+exit "$status"

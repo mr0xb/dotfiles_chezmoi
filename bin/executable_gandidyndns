@@ -1,0 +1,18 @@
+#!/bin/bash
+# Update gandi dns record with current public ip
+
+API_KEY=$GANDI_DDNS_API_KEY
+DOMAIN=$GANDI_DDNS_DOMAIN
+SUBDOMAIN=$GANDI_DDNS_SUBDOMAIN
+EXT_IP=$(curl -s ifconfig.me)  
+CURRENT_ZONE_HREF=$(curl -s -H "X-Api-Key: $API_KEY" https://dns.api.gandi.net/api/v5/domains/$DOMAIN | jq -r '.zone_records_href')
+
+# Update the A Record of the subdomain using PUT
+curl -D- -X PUT -H "Content-Type: application/json" \
+        -H "X-Api-Key: $API_KEY" \
+        -d "{\"rrset_name\": \"$SUBDOMAIN\",
+             \"rrset_type\": \"A\",
+             \"rrset_ttl\": 1200,
+             \"rrset_values\": [\"$EXT_IP\"]}" \
+        $CURRENT_ZONE_HREF/$SUBDOMAIN/A
+
