@@ -1,0 +1,24 @@
+[user]
+	name = mr0xb
+	email = {{ .email | trim | quote }}
+{{ with lookPath "glab" }}
+[credential "https://gitlab.com"]
+	helper =
+	helper = !{{ . }} auth git-credential
+{{ end }}
+{{- if stat (joinPath .chezmoi.homeDir ".local/bin/origin") }}
+[credential "https://origin.cursor.com/git"]
+	helper =
+	helper = !{{ .chezmoi.homeDir }}/.local/bin/origin credential-helper
+[credential "https://origin.cursor.com"]
+	helper =
+	helper = !{{ .chezmoi.homeDir }}/.local/bin/origin credential-helper
+[http "https://origin.cursor.com"]
+	postBuffer = 67108864
+{{ end }}
+[fetch]
+	uriprotocols = https
+[transfer]
+	bundleURI = true
+[include]
+	path = ~/.gitconfig.local

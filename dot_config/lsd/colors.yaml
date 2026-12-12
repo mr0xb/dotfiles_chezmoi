@@ -1,0 +1,56 @@
+# Challenger Deep — lsd color theme
+# Palette: https://github.com/challenger-deep-theme/themes
+#
+# black        #100e23   background    #1b182c   gray        #a6b3cc
+# foreground   #cbe3e7   red           #ff8080   dark_red    #ff5458
+# green        #95ffa4   dark_green    #62d196   yellow      #ffe9aa
+# dark_yellow  #ffb378   blue          #91ddff   dark_blue   #65b2ff
+# magenta      #c991e1   dark_magenta  #906cff   cyan        #aaffe4
+# dark_cyan    #63f2f1   surface       #2a2640   border      #3b3470
+# faint        #5a5475
+
+user: "#ffe9aa"
+group: "#a6b3cc"
+
+permission:
+  read: "#62d196"
+  write: "#ffb378"
+  exec: "#ff5458"
+  exec-sticky: "#c991e1"
+  no-access: "#5a5475"
+  octal: "#91ddff"
+  acl: "#63f2f1"
+  context: "#aaffe4"
+
+date:
+  hour-old: "#95ffa4"
+  day-old: "#62d196"
+  older: "#a6b3cc"
+
+size:
+  none: "#5a5475"
+  small: "#95ffa4"
+  medium: "#ffe9aa"
+  large: "#ff8080"
+
+inode:
+  valid: "#906cff"
+  invalid: "#5a5475"
+
+links:
+  valid: "#906cff"
+  invalid: "#5a5475"
+
+tree-edge: "#3b3470"
+
+git-status:
+  default: "#5a5475"
+  unmodified: "#5a5475"
+  ignored: "#5a5475"
+  new-in-index: "#62d196"
+  new-in-workdir: "#95ffa4"
+  typechange: "#ffb378"
+  deleted: "#ff5458"
+  renamed: "#65b2ff"
+  modified: "#ffe9aa"
+  conflicted: "#ff8080"

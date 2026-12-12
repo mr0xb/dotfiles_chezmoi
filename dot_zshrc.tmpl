@@ -1,0 +1,48 @@
+# Managed by chezmoi: edit with `chezmoi edit ~/.zshrc`
+
+HISTFILE="$HOME/.zsh_history"
+HISTSIZE=100000
+SAVEHIST=100000
+
+setopt EXTENDED_HISTORY
+setopt HIST_IGNORE_DUPS
+setopt HIST_FIND_NO_DUPS
+setopt HIST_EXPIRE_DUPS_FIRST
+setopt HIST_SAVE_NO_DUPS
+setopt HIST_REDUCE_BLANKS
+setopt HIST_VERIFY
+setopt HIST_IGNORE_SPACE
+setopt SHARE_HISTORY
+
+{{ if eq .chezmoi.os "darwin" -}}
+[ -x /opt/homebrew/bin/brew ] && eval "$(/opt/homebrew/bin/brew shellenv)"
+
+{{ end -}}
+typeset -U path
+path=("$HOME/.local/bin" $path)
+
+if command -v mise >/dev/null 2>&1; then
+  eval "$(mise activate zsh)"
+fi
+
+# fzf: fuzzy completion + key bindings (Ctrl-T, Ctrl-R, Alt-C)
+if command -v fzf >/dev/null 2>&1; then
+  eval "$(fzf --zsh)"
+fi
+
+# aliases and functions
+for f in "$HOME"/.zshrc.d/*.zsh(N); do source "$f"; done
+unset f
+
+# run a command with API keys from 1Password. ~/.config/op/work.env holds only
+# op:// references and is deliberately not tracked, as this repo is public
+if [ -r "$HOME/.config/op/work.env" ]; then
+  withapi() { op run --env-file="$HOME/.config/op/work.env" -- "$@"; }
+fi
+
+# machine-specific settings, never tracked (e.g. export OP_ACCOUNT=...)
+[ -r "$HOME/.zshrc.local" ] && source "$HOME/.zshrc.local"
+
+# starship prompt
+command -v starship >/dev/null 2>&1 && eval "$(starship init zsh)"
+bindkey '^[[3~' delete-char

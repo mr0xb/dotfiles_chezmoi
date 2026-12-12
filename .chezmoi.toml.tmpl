@@ -1,0 +1,5 @@
+{{- $work := promptBoolOnce . "work" "Is this a work machine" -}}
+{{- $email := promptStringOnce . "email" "Git email on this machine" -}}
+[data]
+    work = {{ $work }}
+    email = {{ $email | quote }}

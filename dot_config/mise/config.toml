@@ -1,0 +1,6 @@
+[tools]
+1password-cli = "latest"
+btop = "latest"
+go = "1.26.4"
+yt-dlp = { version = "latest", rename_exe = "yt-dlp" }
+zellij = "0.44.3"

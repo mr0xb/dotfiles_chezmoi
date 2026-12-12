@@ -1,14 +1,14 @@
-custom-shader = ./shaders/starfield-colors.glsl
+#custom-shader = ./shaders/starfield-colors.glsl
 #custom-shader = ./shaders/bloom.glsl
 #custom-shader = ./shaders/custom/bling99_compat.glsl
 #custom-shader = ./shaders/iamond_teeth_cursor.glsl
 #custom-shader = ./shaders/custom/cash_money_badge.glsl
+#custom-shader = ./shaders/doom-fire.glsl
 
 background-blur-radius = 15 
 background-opacity = 0.9
 #theme = dark:cyberdream, light:cyberdream-light
-#theme = challengerdeep
-#theme = "Challenger Deep"
+theme = challengerdeep
 
 #window-theme = system
 
@@ -35,3 +35,8 @@ background-blur = 30
 macos-option-as-alt = true
 macos-titlebar-style = transparent
 macos-titlebar-proxy-icon = hidden
+
+#keybind = global:super+grave=toggle_quick_terminal
+#quick-terminal-size = 40%
+#quick-terminal-position = top
+#quick-terminal-autohide = true
